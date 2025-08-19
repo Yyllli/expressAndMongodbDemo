@@ -35,9 +35,11 @@ mongoose.connect(url, {
 
 // 引入路由模块
 const lineRouter = require('./routes/chart'); // 确保路径正确
+const { router: authRouter } = require('./routes/auth'); // 引入认证路由
 
 // 使用路由
 app.use('/api', lineRouter);
+app.use('/api/auth', authRouter); // 注册认证路由，添加api前缀
 
 
 module.exports = app;
