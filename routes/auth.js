@@ -3,10 +3,16 @@ const router = express.Router();
 const User = require('../models/User');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const axios = require('axios');
 
 // JWT 密钥（在生产环境中应该放在环境变量中）
 const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-here';
 const JWT_EXPIRES_IN = '24h'; // Token 有效期24小时
+
+// 微信小程序配置
+const WECHAT_APPID = process.env.WECHAT_APPID || '';
+const WECHAT_SECRET = process.env.WECHAT_SECRET || '';
+const WECHAT_LOGIN_URL = 'https://api.weixin.qq.com/sns/jscode2session';
 
 /**
  * 密码加密工具（与前端保持一致）
@@ -418,6 +424,10 @@ router.get('/me', authenticateToken, async (req, res) => {
                 id: user._id,
                 username: user.username,
                 email: user.email,
+                loginType: user.loginType,
+                openid: user.openid,
+                wechatNickname: user.wechatNickname,
+                avatarUrl: user.avatarUrl,
                 status: user.status,
                 role: user.role,
                 lastLoginAt: user.lastLoginAt,
@@ -430,6 +440,175 @@ router.get('/me', authenticateToken, async (req, res) => {
         res.status(500).json({
             code: 500,
             message: '获取用户信息失败，请稍后重试',
+            data: null
+        });
+    }
+});
+
+/**
+ * 微信小程序登录接口
+ * 前端通过 wx.login() 获取 code，然后调用此接口
+ * POST /api/auth/wechat/login
+ * Body: { code: string, nickname?: string, avatarUrl?: string }
+ */
+router.post('/wechat/login', async (req, res) => {
+    try {
+        const { code, nickname, avatarUrl } = req.body;
+        
+        // 1. 验证必填参数
+        if (!code) {
+            return res.status(200).json({
+                code: 400,
+                message: '微信登录code是必填项',
+                data: null
+            });
+        }
+        
+        // 2. 验证微信配置
+        if (!WECHAT_APPID || !WECHAT_SECRET) {
+            console.error('微信小程序配置缺失：WECHAT_APPID 或 WECHAT_SECRET');
+            return res.status(200).json({
+                code: 500,
+                message: '微信登录服务配置错误，请联系管理员',
+                data: null
+            });
+        }
+        
+        // 3. 使用 code 向微信服务器换取 openid 和 session_key
+        const wechatResponse = await axios.get(WECHAT_LOGIN_URL, {
+            params: {
+                appid: WECHAT_APPID,
+                secret: WECHAT_SECRET,
+                js_code: code,
+                grant_type: 'authorization_code'
+            },
+            timeout: 10000 // 10秒超时
+        });
+        
+        const { openid, session_key, unionid, errcode, errmsg } = wechatResponse.data;
+        
+        // 4. 处理微信返回的错误
+        if (errcode) {
+            console.error('微信登录接口返回错误:', errcode, errmsg);
+            return res.status(200).json({
+                code: 400,
+                message: `微信登录失败：${errmsg || '未知错误'}`,
+                data: null
+            });
+        }
+        
+        if (!openid) {
+            return res.status(200).json({
+                code: 400,
+                message: '获取微信用户信息失败',
+                data: null
+            });
+        }
+        
+        // 5. 查找或创建用户
+        let user = await User.findByOpenid(openid);
+        
+        if (user) {
+            // 用户已存在，更新登录信息
+            user.lastLoginAt = new Date();
+            if (nickname) user.wechatNickname = nickname;
+            if (avatarUrl) user.avatarUrl = avatarUrl;
+            if (unionid && !user.unionid) user.unionid = unionid;
+            await user.save();
+        } else {
+            // 用户不存在，创建新用户
+            // 如果没有 unionid，尝试通过 unionid 查找（防止同一用户在不同小程序中有不同账户）
+            if (unionid) {
+                const existingUserByUnionid = await User.findByUnionid(unionid);
+                if (existingUserByUnionid) {
+                    // 更新已有用户的 openid
+                    existingUserByUnionid.openid = openid;
+                    existingUserByUnionid.lastLoginAt = new Date();
+                    if (nickname) existingUserByUnionid.wechatNickname = nickname;
+                    if (avatarUrl) existingUserByUnionid.avatarUrl = avatarUrl;
+                    await existingUserByUnionid.save();
+                    user = existingUserByUnionid;
+                }
+            }
+            
+            // 如果仍然没有用户，创建新用户
+            if (!user) {
+                user = new User({
+                    loginType: 'wechat',
+                    openid: openid,
+                    unionid: unionid || undefined,
+                    wechatNickname: nickname || '微信用户',
+                    avatarUrl: avatarUrl || undefined,
+                    lastLoginAt: new Date()
+                });
+                await user.save();
+            }
+        }
+        
+        // 6. 检查用户状态
+        if (user.status !== 'active') {
+            return res.status(200).json({
+                code: 403,
+                message: '账号已被禁用，请联系管理员',
+                data: null
+            });
+        }
+        
+        // 7. 生成 JWT token
+        const token = jwt.sign(
+            {
+                id: user._id,
+                openid: user.openid,
+                loginType: user.loginType,
+                role: user.role
+            },
+            JWT_SECRET,
+            { expiresIn: JWT_EXPIRES_IN }
+        );
+        
+        // 8. 返回登录成功响应
+        res.status(200).json({
+            code: 200,
+            message: '微信登录成功',
+            token: token,
+            expiresIn: JWT_EXPIRES_IN,
+            data: {
+                id: user._id,
+                openid: user.openid,
+                loginType: user.loginType,
+                wechatNickname: user.wechatNickname,
+                avatarUrl: user.avatarUrl,
+                status: user.status,
+                role: user.role,
+                lastLoginAt: user.lastLoginAt,
+                createdAt: user.createdAt
+            }
+        });
+        
+    } catch (error) {
+        console.error('微信登录错误:', error);
+        
+        // 处理网络错误
+        if (error.response) {
+            return res.status(200).json({
+                code: 500,
+                message: '微信服务器请求失败，请稍后重试',
+                data: null
+            });
+        }
+        
+        // 处理其他错误
+        if (error.code === 'ECONNABORTED') {
+            return res.status(200).json({
+                code: 500,
+                message: '微信服务器请求超时，请稍后重试',
+                data: null
+            });
+        }
+        
+        res.status(200).json({
+            code: 500,
+            message: '微信登录失败，请稍后重试',
             data: null
         });
     }
